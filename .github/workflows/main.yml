@@ -1,0 +1,154 @@
+name: RDP
+
+on:
+  workflow_dispatch:
+
+jobs:
+  secure-rdp:
+    runs-on: windows-latest
+    # You can increase this up to allowed GitHub maximum, but cannot run for months on GH-hosted runners.
+    timeout-minutes: 3600
+
+    steps:
+      - name: Configure Core RDP Settings
+        run: |
+          # Enable Remote Desktop and disable Network Level Authentication (if needed)
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+                             -Name "fDenyTSConnections" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+                             -Name "UserAuthentication" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+                             -Name "SecurityLayer" -Value 0 -Force
+
+          # Remove any existing rule with the same name to avoid duplication
+          netsh advfirewall firewall delete rule name="RDP-Tailscale" || Write-Host "No existing rule to delete"
+          
+          # Allow incoming connection on port 3389
+          netsh advfirewall firewall add rule name="RDP-Tailscale" `
+            dir=in action=allow protocol=TCP localport=3389
+
+          # Restart the Remote Desktop service to ensure changes take effect
+          Restart-Service -Name TermService -Force
+
+      - name: Create RDP User with 7-month Expiry
+        run: |
+          Add-Type -AssemblyName System.Security
+          $charSet = @{
+              Upper   = [char[]](65..90)      # A-Z
+              Lower   = [char[]](97..122)     # a-z
+              Number  = [char[]](48..57)      # 0-9
+              Special = ([char[]](33..47) + [char[]](58..64) +
+                         [char[]](91..96) + [char[]](123..126)) # Special characters
+          }
+          $rawPassword = @()
+          $rawPassword += $charSet.Upper | Get-Random -Count 4
+          $rawPassword += $charSet.Lower | Get-Random -Count 4
+          $rawPassword += $charSet.Number | Get-Random -Count 4
+          $rawPassword += $charSet.Special | Get-Random -Count 4
+          $password = -join ($rawPassword | Sort-Object { Get-Random })
+          $securePass = ConvertTo-SecureString $password -AsPlainText -Force
+
+          # Set expiry 7 months from now
+          $expiry = (Get-Date).AddMonths(7)
+
+          if (Get-LocalUser -Name "RDP" -ErrorAction SilentlyContinue) {
+              Write-Host "User 'RDP' already exists — updating password and expiry."
+              # Update password
+              $user = Get-LocalUser -Name "RDP"
+              $user | Set-LocalUser -Password $securePass
+              # Set account expiry (Set-LocalUser doesn't have AccountExpires; use ADSI if necessary)
+              try {
+                  # Try using LocalAccount object (PowerShell 7+ may not allow direct AccountExpires)
+                  $obj = ([ADSI]"WinNT://./RDP,user")
+                  # Convert expiry to FileTime (UTC)
+                  $obj.Put("AccountExpirationDate", $expiry)
+                  $obj.SetInfo()
+              } catch {
+                  Write-Host "Could not set AccountExpirationDate via ADSI. Attempting with net user as fallback..."
+                  $expStr = $expiry.ToString("MM/dd/yyyy")
+                  net user RDP $password /expires:$expStr
+              }
+          } else {
+              # Create new user with expiry
+              try {
+                  # Prefer New-LocalUser if it supports -AccountExpires on runner
+                  New-LocalUser -Name "RDP" -Password $securePass -FullName "RDP User" -Description "Created by GH Action" -ErrorAction Stop
+                  # Set expiry with net user as it's broadly available
+                  $expStr = $expiry.ToString("MM/dd/yyyy")
+                  net user RDP $password /expires:$expStr
+              } catch {
+                  Write-Error "Failed to create or configure user: $_"
+                  exit 1
+              }
+          }
+
+          # Add to groups
+          Add-LocalGroupMember -Group "Administrators" -Member "RDP" -ErrorAction SilentlyContinue
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "RDP" -ErrorAction SilentlyContinue
+          
+          # Export credentials to GITHUB_ENV (so later steps can use them)
+          echo "RDP_CREDS=User: RDP | Password: $password" >> $env:GITHUB_ENV
+          echo "RDP_EXPIRY=$($expiry.ToString('u'))" >> $env:GITHUB_ENV
+
+          if (-not (Get-LocalUser -Name "RDP")) {
+              Write-Error "User creation failed"
+              exit 1
+          }
+          Write-Host "RDP user created/updated. Expiry set to $expiry"
+
+      - name: Install Tailscale
+        run: |
+          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+          $installerPath = "$env:TEMP\tailscale.msi"
+          
+          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
+          Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
+          Remove-Item $installerPath -Force
+
+      - name: Establish Tailscale Connection
+        env:
+          TAILSCALE_AUTH_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+        run: |
+          # Bring up Tailscale with the provided auth key and set a unique hostname
+          & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=$env:TAILSCALE_AUTH_KEY --hostname=gh-runner-$env:GITHUB_RUN_ID
+          
+          # Wait for Tailscale to assign an IP
+          $tsIP = $null
+          $retries = 0
+          while (-not $tsIP -and $retries -lt 10) {
+              $tsIP = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4
+              Start-Sleep -Seconds 5
+              $retries++
+          }
+          
+          if (-not $tsIP) {
+              Write-Error "Tailscale IP not assigned. Exiting."
+              exit 1
+          }
+          echo "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
+      
+      - name: Verify RDP Accessibility
+        run: |
+          Write-Host "Tailscale IP: $env:TAILSCALE_IP"
+          
+          # Test connectivity using Test-NetConnection against the Tailscale IP on port 3389
+          $testResult = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389
+          if (-not $testResult.TcpTestSucceeded) {
+              Write-Error "TCP connection to RDP port 3389 failed"
+              exit 1
+          }
+          Write-Host "TCP connectivity successful!"
+
+      - name: Output Access Details
+        run: |
+          Write-Host "`n=== RDP ACCESS DETAILS ==="
+          Write-Host "Address: $env:TAILSCALE_IP"
+          Write-Host "Username: RDP"
+          # Read the saved credentials (from GITHUB_ENV variable)
+          if ($env:RDP_CREDS) {
+              Write-Host "Password (from GITHUB_ENV): $env:RDP_CREDS"
+          } else {
+              Write-Host "Password not available in env. Check previous steps' output."
+          }
+          Write-Host "Account Expiry (UTC): $env:RDP_EXPIRY"
+          Write-Host "===========================`n"
